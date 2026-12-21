@@ -27,8 +27,10 @@ export default function App() {
             <div className="brand">
               <span className="brand-mark">LP</span>
               <div>
-                <h1>Lotto Predictor</h1>
-                <span className="tagline">Statistical analysis, not guesswork</span>
+                <h1>Lotto Picker</h1>
+                <span className="tagline">
+                  Statistical analysis, not guesswork
+                </span>
               </div>
             </div>
             <label className="lottery-switcher">
@@ -63,16 +65,25 @@ export default function App() {
       </header>
       <main className="app-main">
         {page === "dashboard" ? (
-          <Dashboard key={lotteryKey} lottery={lottery} onAddResult={() => setPage("add")} />
+          <Dashboard
+            key={lotteryKey}
+            lottery={lottery}
+            onAddResult={() => setPage("add")}
+          />
         ) : page === "history" ? (
           <DrawHistory key={lotteryKey} lottery={lottery} />
         ) : (
-          <AddResult key={lotteryKey} lottery={lottery} onDone={() => setPage("dashboard")} />
+          <AddResult
+            key={lotteryKey}
+            lottery={lottery}
+            onDone={() => setPage("dashboard")}
+          />
         )}
       </main>
       <footer className="app-footer">
         Lottery draws are random. This tool measures historical patterns and
-        tests them honestly against chance — it cannot guarantee winnings. Play responsibly.
+        tests them honestly against chance — it cannot guarantee winnings. Play
+        responsibly.
       </footer>
     </div>
   );
