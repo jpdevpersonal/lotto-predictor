@@ -51,10 +51,14 @@ dotnet test
 - 3,226 data rows covering draw numbers 1–3202 (Nov 1994 – Aug 2026). Headers and values carry
   padding spaces; the importer trims everything.
 - **Duplicate draw numbers**: draws 3179–3202 each appear **twice** with different number sets,
-  machines ("Lotto 4/5/6") and ball sets. These are two genuinely independent draw events held
-  under one draw number, not data errors. **Both rows are kept** as separate draw events — each is
-  a real sample from the same ball pool, so discarding either would throw away information.
-  Chronological order within a shared draw number preserves the file's own ordering.
+  machines ("Lotto 4/5/6") and ball sets. Both rows are kept and treated as one UK Lotto decision
+  group, identified by draw number **and date** (legacy manual data can reuse a draw number on
+  another date). The legacy CSV does not verify round order: file position and machine name are **not**
+  round identifiers. Results retain an unknown round identity. Group chance calculations assume
+  independent fair rounds; the CSV itself does not establish independence.
+- Optional CSV columns `Round` and `ExpectedRounds` supply explicit identities and completeness.
+  Without them, legacy groups use their recorded row count (one or two); an absent legacy row
+  cannot be detected from this file alone. New manual UK results explicitly expect two rounds.
 - **Ball pool change**: draws 1–2065 use balls 1–49; from draw 2066 (Oct 2015) the pool is 1–59.
   The analysis is era-aware: numbers 50–59 are only counted as "eligible" from draw 2066 onward,
   otherwise their frequencies would be systematically understated. New results are validated
@@ -79,6 +83,8 @@ dotnet test
   The last analysis stays visible. The **Recalculate** button is **red** when analysis is missing
   or stale and **green** when current. Text labels convey the status without relying on colour.
   New predictions, portfolios and consensus lines are blocked until recalculation succeeds.
+  An incomplete UK Lotto group also blocks recalculation and generation until its missing round
+  is saved. It is not a miss and cannot advance learning.
 - **Use all available history for training/backtesting** defaults off independently per lottery.
   Off retains the usual 1,000-draw evaluation window; on evaluates all available history after
   the 150-draw warmup. Changing the checkbox immediately requests recalculation.
@@ -99,45 +105,66 @@ API: `GET /api/analysis/status` reads the selected lottery's status;
 usual mutation key. All games use `X-Lottery`. Missing/stale analysis blocks generation with
 HTTP 409 Problem Details. See [Analysis.http](backend/LottoPredictor.Api/Analysis.http).
 
-1. `FeatureCalculator` computes per-number features (era-aware frequency rate, counts over the
-   last 10/25/50/100 draws, draws since last seen, average gap, gap ratio, recent-vs-long-term
-   ratio, positional counts, and a **Bayesian bias z-score** of observed appearances vs a
-   fair-machine expectation) plus pair/triple co-occurrence counts, combination-level
-   distributions (sum, range, odd/even, consecutive numbers, low/high split) and a **chi-square
-   uniformity test** over the current era — always from a strict prefix of draws.
-2. `PredictionEngine` z-scores the features and combines them with a strategy's weights
-   (long-term, recent, gap, momentum, bias, bonus), then searches combinations of the top
-   18 candidates, adding a pair-synergy bonus and a soft typicality penalty (extreme sum /
-   odd-even balance / range / clustering are penalised, never excluded).
+1. `FeatureCalculator` computes per-number features (era-standardised frequency rate, counts over
+   the last 10/25/50/100 draws, multi-horizon EWMA rate, draws since last seen, era-scaled average
+   gap, gap ratio, renewal gap-hazard residual, recent-vs-long-term ratio, positional counts,
+   active `Machine` / `BallSet` physical equipment affinity, and a **Bayesian bias z-score** of
+   observed appearances vs a fair-machine expectation) plus pair/triple co-occurrence counts,
+   combination-level distributions (sum, range, odd/even, consecutive numbers, low/high split) and
+   a **chi-square uniformity test** over the current constant-pool era — always from a strict
+   prefix of draws.
+2. `PredictionEngine` orthogonalises and z-scores the features and combines them with a strategy's
+   weights (long-term, recent, gap, momentum, bias, bonus/secondary), then searches combinations of
+   the top 18 candidates followed by 1-opt full-pool ball swap refinement, adding a pair-synergy
+   bonus and a soft typicality penalty (extreme sum / odd-even balance / range / clustering are
+   penalised, never excluded).
 3. `Backtester` runs walk-forward validation: for each of the last 1,000 draws (or available history
    after 150 warmup draws) it predicts using
    only earlier draws and records matches, for every candidate strategy, for an **online hedge
-   ensemble**, and for a seeded random baseline. Selection ranks three-plus hit rate first,
-   then average matches, using only the earlier two-thirds; displayed results use the later
-   one-third. Recency-weighted averages remain secondary diagnostics.
-4. The verdict compares the strategy selected on earlier walk-forward draws against the untouched
+   ensemble** (including walk-forward `online-logit`), and for a seeded random baseline. Selection
+   ranks three-plus hit rate first, then average matches, recency-weighted matches, and dense
+   per-step `scoreZ`, using only the earlier two-thirds; displayed results use the later one-third.
+   When a lottery has a separate bonus pool (such as EuroMillions Lucky Stars or Set For Life Life
+   Ball), a dedicated strategy and hedge weighting are calibrated for that pool.
+4. Historical verdicts are **exploratory**, never proof of an accuracy advantage. The backtest compares the strategy selected on earlier walk-forward draws against the untouched
   chronological holdout using an **exact one-sided binomial test** for the three-plus objective,
   while still reporting average matches against the analytic random expectation (36/59 ≈ 0.61
   matches). Random three-plus odds are approximately 1 in 92 for UK Lotto. The verdict warns
   when fewer than ten random hits are expected on the holdout. Longer windows still do not
-  guarantee sufficient statistical power. A calibrated fixed-size-set log score versus uniform
+  guarantee sufficient statistical power. UK Lotto freezes every strategy's line, including the
+  online and ensemble lines, before the first round; both rounds score that same line. No group
+  crosses the warmup, training or holdout boundary. Online and hedge updates wait for completion.
+  Per-round matches remain available, while group success means **at least one** round hit 3+.
+  A calibrated fixed-size-set log score versus uniform
   sampling without replacement, and average matches, provide denser secondary feedback.
 
 ### How learning works
 
-Learning is **forward-only**. A strategy is judged and rewarded only on draws that happened after
-its prediction was frozen. Backtests are still used to bootstrap, but real results take over as
-they accumulate.
+Learning uses frozen pre-result lines. Historical clean replays bootstrap derived parameters,
+but do not manufacture prospective predictions. Composite rewards rank experiments; they are
+not evidence that a single line's 3+ accuracy beats chance.
 
 - **Shadow ledger** (`ShadowLedger`, table `ShadowPredictions`): after every saved result (and
   after each recalculation), every live strategy freezes the line it would play for the next
   draw. It also stores its standardised per-ball scores. When that draw is saved, the lines are
-  scored: matches, three-plus, and the reward below. Draws added in one request are processed in
-  sequence order, so each step sees only earlier draws. Correcting a draw re-scores the lines
-  that targeted it. Unscored lines that could have seen it are frozen again. Scored lines that
-  saw it are marked invalid and excluded. Hedge and online-model updates already applied are not
-  rewound. Learning runs after the result is committed, so a failure never blocks data entry; it
-  is recorded and shown on the dashboard.
+  scored: matches, three-plus, and the reward below. UK Lotto stores per-round scores in
+  `ShadowRoundEvaluations` and one completed-group outcome in `ShadowPredictions`. The mean
+  per-round reward drives one hedge update, and mean per-round observations drive one online
+  gradient update from pre-group features. Pending groups never advance either model.
+  Group scoring and updates commit atomically; late round two, retries and restart do not
+  double-count. EuroMillions and Set For Life retain single-round decisions and separate bonus pools.
+- **Corrections and recovery**: saving a correction atomically persists a stale marker. The result
+  remains saved even if subsequent repair fails. Original prediction numbers, creation timestamps
+  and shadow weights are retained; unchanged lines targeting the corrected group are rescored.
+  All downstream predictions, including unscored ones, are retained but invalidated.
+  **Recalculate** resets contaminated hedge, online coefficients/accumulators, generation and
+  selection state, retires (without deleting) old learned records, and performs the same clean
+  chronological walk-forward bootstrap as a fresh database with the corrected history and options.
+  Only the earlier training prefix breeds candidates. Repair is transactional: failure preserves
+  the stale marker, displays the error, and blocks generation, including after restart. Retry
+  recalculation with valid configuration. Historical invalidated lines never become evidence
+  again; newly frozen future lines get new IDs/timestamps while old invalid records remain.
+  Adding a missing round to a previously completed legacy singleton also requires this repair.
 - **Composite reward** (`LearningSignals`):
   `reward = scoreZ + 0.25·(I(3+) − p₃)/√(p₃(1−p₃))`. `scoreZ` is the standardised sum of the
   drawn balls' scores; under fair draws it has mean 0 and variance 1 exactly, whatever the
@@ -150,7 +177,8 @@ they accumulate.
   falls behind can recover. The weights carry over between draws and restarts instead of being
   rebuilt from uniform on every analysis. The backtest uses the same reward.
 - **Champion/challenger evolution** (`StrategyOptimizer`, `LearnedStrategies.Status`): each
-  rebuild breeds a deterministic generation from training-prefix winners. The generation number
+  rebuild runs multi-generation tournament evolution strictly inside the pre-holdout training
+  prefix using variance-reduced composite fitness and blend crossover (BLX-α). The generation number
   advances only when a new draw exists, so rebuilding the same data is reproducible. At most once
   every 8 new draws, the 4 best fresh candidates (by the backtest's selection metric) join a live
   population of up to 16 challengers. Each records `BornAfterSequence`. Live challengers are never
@@ -158,12 +186,28 @@ they accumulate.
   is needed, the challenger with the lowest **shrunk** prospective reward
   (`mean·n/(n+20)`) is retired, but only after 20 scored draws, and never the current champion.
 - **Online model** (`OnlineBallModel`, `online-logit`): a per-ball conditional-logit model over
-  the same six standardised features. After each draw it takes one AdaGrad gradient step, with
+  the same six standardised features. After each draw it takes one adaptive gradient step (with an
+  EMA squared-gradient accumulator window so adaptation never freezes on long histories), with
   L2 shrinkage toward the fair-machine prior of zero weights, using features from earlier draws
   only. On a fair machine its coefficients stay near zero; a real bias would pull them away.
-  The first recalculation warm-starts it walk-forward over the evaluation window. It then joins
-  the hedge ensemble and the ledger like any other strategy.
-- **Promotion gate** (`ProspectiveEvaluator`): the active strategy comes from the backtest until
+  The first recalculation warm-starts it walk-forward over the evaluation window and calibrates
+  its initial hedge weight. It then joins the hedge ensemble and the ledger like any other strategy.
+- **UK Lotto confirmation gate** (`ProspectiveConfirmation`, `ConfirmationLedger`): the first
+  successful recalculation preselects one fixed challenger using training-only rankings and stores
+  its full weights, declaration timestamp, rules version `uk-single-line-groups-v1`, review size
+  (default **500 complete groups**) and alpha (default **0.01**) before scoring any result.
+  The challenger freezes one line before each group begins; it cannot switch mid-trial. The
+  independent confirmation line is not a portfolio or hedge member. Recalculation or configuration
+  changes cannot change an existing trial's rules. There is **no early hypothesis test**.
+  At the one fixed review point, equal group probabilities use the exact upper-tail binomial test;
+  mixed probabilities use the exact upper-tail Poisson-binomial test. Only an excess of 3+ group
+  successes meeting the predeclared threshold permits accuracy-based promotion. The dashboard
+  displays sample size, hits, expected chance hits and the final test result. Before review or
+  after a failed test it displays **“No demonstrated edge.”**
+  Completed trials are not repeatedly tested on larger samples. Missing pre-result records or a
+  correction invalidate confirmation; there is no automatic trial restart or replacement cohort.
+  A new trial would require an explicitly designed new rules version, not erasing the old state.
+- **Other lotteries' ranking gate** (`ProspectiveEvaluator`): unchanged; the active strategy comes from the backtest until
   100 prospective draws are scored. After that the incumbent (the hedge ensemble by default)
   is kept unless a challenger with at least 100 scored draws beats it on a **paired** test of
   per-draw reward. The test needs Bonferroni-corrected one-sided confidence of
@@ -179,8 +223,12 @@ they accumulate.
   strategy's cumulative matches above random expectation and cumulative score z on real draws.
   With no edge, these wander around zero with spread growing like √draws.
 
-All settings live in `AnalysisOptions`. New tables and columns are created on startup by
-`LearningSchema`, so existing databases upgrade in place.
+All settings live in `AnalysisOptions`. `LearningSchema` adds nullable round metadata, audit
+validity fields and the per-round shadow table without deleting existing records. The shadow
+uniqueness index now covers valid records only, retaining invalid audit versions alongside fresh
+future freezes. The repeatable UK upgrade marks old derived state stale; legacy row-by-row
+learning is not accepted as prospective group evidence. Back up databases before upgrading.
+Use disposable database copies for validation, with the API's `--contentRoot` set to that directory.
 
 **Limitations.** If draws are independent and uniform (as the χ² test suggests), every reward
 has mean zero. No amount of learning can then produce a lasting edge; the system is designed to
@@ -211,7 +259,11 @@ random distinct lines):
 | 50 | 41.78% | 47.02% | 47.07% | 54.32% |
 
 The gains come only from line overlap, not from forecasting numbers: every individual line still
-has the same 1 in 92 chance of 3+ matches.
+has the same 1 in 92 chance of 3+ matches. The exact 6/59 single-line probability is
+`sum(C(6,k)*C(53,6-k), k=3..6) / C(59,6) = 0.010864102146516248`.
+For R independent equal-odds rounds, the same-line group chance is `1 - (1-p)^R`;
+two rounds give `0.02161017557758249` (about 2.1610%). Two hits count as one group success.
+Synthetic fair/biased fixtures validate the test's direction and review gate, not the real lottery.
 
 API objective fields now use `ThreePlus` / `threePlus` instead of `FourPlus` / `fourPlus`;
 `minimumLinesForEvenOdds` replaces `linesForEvenOdds`. New predictions use model version
@@ -219,15 +271,17 @@ API objective fields now use `ThreePlus` / `threePlus` instead of `FourPlus` / `
 are recalculated for the new objective. Old performance logs remain historical/exploratory.
 
 For UK Lotto, the add-result screen accepts two rounds of six numbers in one submission. They are validated and
-stored atomically as consecutive draw events with the same draw number and date. Both rounds feed
-the statistics, optimizer, and future backtests. A prediction targets one chronological draw event,
-so an outstanding prediction is evaluated against round 1; generate a new prediction after saving
-the result to target the next future event.
+stored atomically with explicit round identities and the same draw number and date. Both rounds
+feed future statistics and learning only as a complete decision. The same outstanding prediction
+is evaluated against both rounds, with a separate nullable group 3+ outcome (null while pending).
+The compatibility single-result endpoint starts a pending two-round UK group. Generate for the
+next group only after completing and recalculating the current one. Portfolio optimisation is unchanged.
 
 The History view initially loads only the newest 100 stored rounds for a fast response; **Load All**
 explicitly retrieves the complete history. Any round's six numbers can be corrected; this
-invalidates the cached analysis and recalculates predictions that were evaluated against that
-round. If the newest draw has only one round, the view also offers **Add Missing Round**. Missing
+invalidates derived state and rescores unchanged predictions that targeted that round. UK group
+draw numbers and dates are immutable; number/bonus corrections remain supported.
+If the newest draw has only one round, the view also offers **Add Missing Round**. Missing
 rounds cannot be inserted into older draw groups because doing so would rewrite the chronological
 training data seen by already-stored predictions and invalidate their audit trail.
 

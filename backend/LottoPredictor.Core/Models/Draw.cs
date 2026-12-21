@@ -12,6 +12,9 @@ public class Draw
 
     /// <summary>Draw number from the source data. Not unique: recent draw events share numbers.</summary>
     public int DrawNumber { get; set; }
+    public int? Round { get; set; }
+    public int? ExpectedRounds { get; set; }
+    public DateTime? RecordedUtc { get; set; }
 
     public DateOnly Date { get; set; }
     public int N1 { get; set; }

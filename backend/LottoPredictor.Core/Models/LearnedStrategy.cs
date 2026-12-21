@@ -4,6 +4,7 @@ namespace LottoPredictor.Core.Models;
 /// Persisted so learning accumulates across restarts and new draws.</summary>
 public class LearnedStrategy
 {
+    public bool Invalid { get; set; }
     public int Id { get; set; }
     public string Name { get; set; } = "";
     public double WLongTerm { get; set; }

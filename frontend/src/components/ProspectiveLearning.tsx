@@ -75,25 +75,47 @@ function ProspectiveChart({ series, metric }: { series: ProspectiveSeriesDto[]; 
 
 export function ProspectiveLearning({ prospective }: { prospective: ProspectiveLearningDto }) {
   const [metric, setMetric] = useState<Metric>("excess");
-  const { selection, leaderboard, onlineModel } = prospective;
+  const { selection, leaderboard, onlineModel, confirmation } = prospective;
   const progress = Math.min(1, selection.prospectiveDraws / Math.max(1, selection.minProspectiveDraws));
 
   return (
     <>
       <h3>Prospective learning (real results only)</h3>
+      {confirmation && (
+        <section aria-label="UK Lotto prospective confirmation">
+          <h3>Single-line confirmation</h3>
+          <p className="verdict">{confirmation.verdict}</p>
+          <p>
+            Fixed challenger: {confirmation.challenger}. Rules: {confirmation.rulesVersion}.
+            {" "}Review once at {confirmation.reviewSize} complete groups; alpha {confirmation.alpha}.
+          </p>
+          <p>
+            Sample: {confirmation.sampleSize}/{confirmation.reviewSize}; 3+ group hits: {confirmation.hits};
+            {" "}expected chance hits: {confirmation.expectedChanceHits.toFixed(4)}.
+            {" "}{confirmation.pValue === null ? "No early test performed." :
+              `${confirmation.test}: p=${confirmation.pValue.toPrecision(6)}; ${confirmation.passed ? "PASS" : "FAIL"}.`}
+          </p>
+          <p className="muted">
+            The same pre-result line is scored in both UK Lotto rounds. A group counts once,
+            even with two hits; incomplete groups remain pending. Chance assumes independent rounds.
+            Composite rankings below are exploratory and cannot establish a 3+ accuracy advantage.
+          </p>
+        </section>
+      )}
       <p className="muted">
-        Before each draw, every live strategy freezes the line it would play. After the draw, those
+        Before each draw group, every live strategy freezes the line it would play. After the complete group, those
         lines are scored, and the hedge weights, the online model and the challenger population learn
         from the result. Nothing is judged on a draw it could have seen, so this record is free of
-        hindsight. <strong>{prospective.scoredDraws}</strong> draw(s) scored
+        hindsight. <strong>{prospective.scoredDraws}</strong> complete decision(s) scored
         {prospective.lastScoredSequence ? ` (latest: draw ${prospective.lastScoredSequence})` : ""},{" "}
         {prospective.pendingLines} line(s) waiting for the next result.
       </p>
 
       <p className="verdict">
         Active strategy chosen by{" "}
-        <strong>{selection.source === "prospective" ? "real results" : "the backtest"}</strong>
-        {selection.source === "backtest" && (
+        <strong>{selection.source === "confirmation" ? "fixed prospective confirmation" :
+          selection.source === "prospective" ? "real results" : "exploratory backtest ranking"}</strong>
+        {!confirmation && selection.source === "backtest" && (
           <>
             {" "}
             (real results take over after {selection.minProspectiveDraws} scored draws:{" "}
@@ -134,9 +156,9 @@ export function ProspectiveLearning({ prospective }: { prospective: ProspectiveL
                 <th>Strategy</th>
                 <th>Kind</th>
                 <th>Draws</th>
-                <th>Avg matches (random)</th>
+                <th>Avg per-round matches (random)</th>
                 <th>3+ hits (random)</th>
-                <th title="Mean ranking z × √draws; about N(0,1) for a fair machine">Score z</th>
+                <th title="Descriptive ranking score, not evidence of 3+ accuracy">Score z</th>
                 <th title="Mean composite reward shrunk toward 0">Shrunk reward</th>
                 <th>Hedge weight</th>
               </tr>
@@ -171,7 +193,7 @@ export function ProspectiveLearning({ prospective }: { prospective: ProspectiveL
         <>
           <h3>Online model</h3>
           <p className="muted">
-            A logistic ball model updated once per draw, using only earlier draws ({onlineModel.updates}{" "}
+            A logistic ball model updated only after a complete decision, using pre-group features ({onlineModel.updates}{" "}
             updates, through draw {onlineModel.updatedThroughSequence}). Coefficients near zero mean the
             feature has carried no information so far.
           </p>

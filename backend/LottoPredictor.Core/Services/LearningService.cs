@@ -38,6 +38,7 @@ public class LearningService(
         var snapshot = await analysis.GetSnapshotAsync(ct);
 
         var learned = await db.LearnedStrategies.AsNoTracking()
+            .Where(s => !s.Invalid)
             .OrderByDescending(s => s.RecencyWeightedAvg)
             .ToListAsync(ct);
         var history = await db.StrategyPerformanceLogs.AsNoTracking()
@@ -194,6 +195,8 @@ public class LearningService(
             leaderboard,
             series,
             onlineDto,
-            string.IsNullOrWhiteSpace(lastError) ? null : lastError);
+            string.IsNullOrWhiteSpace(lastError) ? null : lastError,
+            lotterySelection.Current == LotteryProfile.UkLotto
+                ? (await new ConfirmationLedger(db, ledger).LoadAsync(ct))?.Result : null);
     }
 }

@@ -73,6 +73,44 @@ public class LearningLoopTests
     }
 
     [Fact]
+    public void Online_model_with_ema_accumulators_adapts_to_late_regime_shift()
+    {
+        var rng = new Random(19);
+        var history = RandomHistory(450, 59, seed: 19);
+        // After 350 fair draws (beyond MaxAccumulatorWindow = 250), ball 23 becomes strongly biased.
+        for (int i = 350; i < history.Count; i++)
+        {
+            var set = new HashSet<int> { 23 };
+            while (set.Count < 6) set.Add(rng.Next(1, 60));
+            history[i] = Ev(i + 1, [.. set.OrderBy(x => x)]);
+        }
+
+        var model = TrainWalkForward(history, 50);
+        Assert.All(model.Accumulators, acc => Assert.True(acc < 1000, $"Accumulator grew unbounded: {acc}"));
+        var scores = PredictionEngine.ScoreNumbers(FeatureCalculator.Compute(history), model.ToStrategy());
+        var top3 = scores.OrderByDescending(kv => kv.Value).Take(3).Select(kv => kv.Key).ToList();
+        Assert.Contains(23, top3);
+    }
+
+    [Fact]
+    public void Multi_generation_prefix_evolution_is_deterministic_and_normalised()
+    {
+        var history = RandomHistory(240, 59, seed: 29);
+        var first = StrategyOptimizer.EvolveOnPrefix(
+            history, ScoringStrategy.Candidates, generation: 3, evalWindow: 40, warmup: 150);
+        var second = StrategyOptimizer.EvolveOnPrefix(
+            history, ScoringStrategy.Candidates, generation: 3, evalWindow: 40, warmup: 150);
+
+        Assert.Equal(first.Select(s => s.Describe()), second.Select(s => s.Describe()));
+        Assert.All(first, c =>
+        {
+            double sum = c.WLongTerm + c.WRecent + c.WGap + c.WMomentum + c.WBias + c.WBonus;
+            Assert.Equal(1.0, sum, 2);
+            Assert.StartsWith("learned-g3-", c.Name);
+        });
+    }
+
+    [Fact]
     public void Live_hedge_moves_weight_toward_the_rewarded_strategy_and_keeps_a_floor()
     {
         var rows = new List<HedgeWeightState>
@@ -256,7 +294,7 @@ public sealed class ShadowLedgerTests : IDisposable
             updatesBefore = db.OnlineModelStates.Single().Updates;
 
         int[] result = [1, 2, 3, 4, 5, 6];
-        var added = await draws.AddDrawAsync(new AddDrawRequest(result));
+        var added = (await draws.AddDrawRoundsAsync(new AddDrawRoundsRequest([result, result])))[0];
 
         using (var db = factory.CreateDbContext())
         {
@@ -267,14 +305,14 @@ public sealed class ShadowLedgerTests : IDisposable
                 Assert.Equal(Backtester.CountMatches(s.Numbers(), result), s.Matches);
                 Assert.NotNull(s.Reward);
             });
-            Assert.Contains(db.ShadowPredictions, s => s.CutoffSequence == 201 && s.Reward == null);
+            Assert.Contains(db.ShadowPredictions, s => s.CutoffSequence == 202 && s.Reward == null);
 
             var online = db.OnlineModelStates.Single();
             Assert.Equal(updatesBefore + 1, online.Updates);
-            Assert.Equal(201, online.UpdatedThroughSequence);
+            Assert.Equal(202, online.UpdatedThroughSequence);
 
             var hedge = db.HedgeWeightStates.ToList();
-            Assert.Contains(hedge, h => h.UpdatedThroughSequence == 201);
+            Assert.Contains(hedge, h => h.UpdatedThroughSequence == 202);
             Assert.Equal(1.0, hedge.Sum(h => Math.Exp(h.LogWeight)), 6);
         }
     }
@@ -284,7 +322,8 @@ public sealed class ShadowLedgerTests : IDisposable
     {
         Seed(RandomHistory(200, 59));
         await analysis.RecalculateAsync();
-        var added = await draws.AddDrawAsync(new AddDrawRequest([1, 2, 3, 4, 5, 6]));
+        var added = (await draws.AddDrawRoundsAsync(new AddDrawRoundsRequest(
+            [[1, 2, 3, 4, 5, 6], [7, 8, 9, 10, 11, 12]])))[0];
 
         int[] corrected = [7, 8, 9, 10, 11, 12];
         await draws.UpdateDrawAsync(added.Id, new UpdateDrawRequest(corrected));
@@ -292,9 +331,9 @@ public sealed class ShadowLedgerTests : IDisposable
         {
             Assert.All(db.ShadowPredictions.Where(s => s.CutoffSequence == 200).ToList(), s =>
                 Assert.Equal(Backtester.CountMatches(s.Numbers(), corrected), s.Matches));
-            var refrozen = db.ShadowPredictions.Where(s => s.CutoffSequence == 201).ToList();
+            var refrozen = db.ShadowPredictions.Where(s => s.CutoffSequence == 202).ToList();
             Assert.NotEmpty(refrozen);
-            Assert.All(refrozen, s => Assert.False(s.Invalid));
+            Assert.All(refrozen, s => Assert.True(s.Invalid));
         }
 
         int olderId;
@@ -313,6 +352,7 @@ public sealed class ShadowLedgerTests : IDisposable
     [Fact]
     public async Task Evolution_advances_only_with_new_draws_and_admits_challengers_per_interval()
     {
+        options.GenerationIntervalDraws = 4;
         Seed(RandomHistory(200, 59));
         var first = await analysis.RecalculateAsync();
         Assert.Equal(1, first.LearningGeneration);
@@ -330,19 +370,21 @@ public sealed class ShadowLedgerTests : IDisposable
         analysis.Invalidate();
         Assert.Equal(1, (await analysis.RecalculateAsync()).LearningGeneration);
 
-        await draws.AddDrawAsync(new AddDrawRequest([1, 2, 3, 4, 5, 6]));
+        await draws.AddDrawRoundsAsync(new AddDrawRoundsRequest(
+            [[1, 2, 3, 4, 5, 6], [7, 8, 9, 10, 11, 12]]));
         var second = await analysis.RecalculateAsync();
         Assert.Equal(2, second.LearningGeneration);
         using (var db = factory.CreateDbContext())
             Assert.Equal(options.ChallengersAdmittedPerGeneration, db.LearnedStrategies.Count());
 
-        await draws.AddDrawAsync(new AddDrawRequest([7, 8, 9, 10, 11, 12]));
+        await draws.AddDrawRoundsAsync(new AddDrawRoundsRequest(
+            [[7, 8, 9, 10, 11, 12], [13, 14, 15, 16, 17, 18]]));
         var third = await analysis.RecalculateAsync();
         Assert.Equal(3, third.LearningGeneration);
         using (var db = factory.CreateDbContext())
         {
             Assert.Equal(2 * options.ChallengersAdmittedPerGeneration, db.LearnedStrategies.Count());
-            Assert.Contains(db.LearnedStrategies, s => s.BornAfterSequence == 202);
+            Assert.Contains(db.LearnedStrategies, s => s.BornAfterSequence == 204);
         }
         Assert.Contains(third.EnsembleMembers, s => s.Name == OnlineBallModel.StrategyName);
         Assert.Contains(third.EnsembleMembers, s => s.Name.StartsWith("learned-g3-"));

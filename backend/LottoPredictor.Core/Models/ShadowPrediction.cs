@@ -29,10 +29,24 @@ public class ShadowPrediction
     public DateTime? ScoredUtc { get; set; }
     /// <summary>Set when a draw at or before the cutoff was edited after freezing.</summary>
     public bool Invalid { get; set; }
+    public bool GroupComplete { get; set; }
+    public double? GroupChance { get; set; }
+    public ICollection<ShadowRoundEvaluation> Rounds { get; set; } = [];
 
     public int[] Numbers() => NumbersCsv.Split(',', StringSplitOptions.RemoveEmptyEntries)
         .Select(int.Parse).ToArray();
 
     public double[] Scores() => ScoresCsv.Split(',', StringSplitOptions.RemoveEmptyEntries)
         .Select(s => double.Parse(s, System.Globalization.CultureInfo.InvariantCulture)).ToArray();
+}
+
+public class ShadowRoundEvaluation
+{
+    public int Id { get; set; }
+    public int ShadowPredictionId { get; set; }
+    public int DrawId { get; set; }
+    public int? Round { get; set; }
+    public int Matches { get; set; }
+    public double ScoreZ { get; set; }
+    public double Reward { get; set; }
 }

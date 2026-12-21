@@ -1,5 +1,11 @@
 namespace LottoPredictor.Core.Analysis;
 
+public sealed record GroupBacktest(string StrategyName, int DrawNumber, DateOnly Date, bool Holdout,
+    int[] Numbers, int[] RoundMatches, double Chance)
+{
+    public bool ThreePlus => RoundMatches.Any(m => m >= 3);
+}
+
 public sealed record StrategyBacktest(
     ScoringStrategy Strategy,
     int Evaluated,
@@ -14,6 +20,7 @@ public sealed record StrategyBacktest(
 
 public sealed class BacktestReport
 {
+    public IReadOnlyList<GroupBacktest> Groups { get; init; } = [];
     public required IReadOnlyList<StrategyBacktest> Strategies { get; init; }
     public required IReadOnlyList<StrategyBacktest> SelectionStrategies { get; init; }
     public required StrategyBacktest Best { get; init; }
@@ -64,81 +71,138 @@ public static class Backtester
         DateOnly? poolExpansionDate = null,
         Action<int, int>? onProgress = null,
         CancellationToken ct = default,
-        Action<int, FeatureSet, DrawEvent>? onStep = null)
+        Action<int, FeatureSet, DrawEvent>? onStep = null,
+        IReadOnlyList<PoolRule>? ruleEras = null,
+        bool includeOnlineInHedge = false,
+        Action<FeatureSet, IReadOnlyList<DrawEvent>>? onGroup = null)
     {
+        var groups = DrawGroups.Build(draws);
+        int completeEnd = groups.TakeWhile(g => g.Complete).LastOrDefault()?.End ?? 0;
+        draws = Prefix(draws, completeEnd);
         if (draws.Count <= warmup + 2)
             throw new InvalidOperationException($"Need more than {warmup + 2} draws to backtest.");
 
-        int start = Math.Max(warmup, draws.Count - evalWindow);
+        int start = DrawGroups.BoundaryAtOrAfter(draws, Math.Max(warmup, draws.Count - evalWindow));
         int evaluated = draws.Count - start;
-        int selectionEvaluated = SelectionCutoff(draws.Count, evalWindow, warmup) - start;
+        int selectionCutoff = SelectionCutoff(draws, evalWindow, warmup);
+        int selectionEvaluated = selectionCutoff - start;
         int holdoutEvaluated = evaluated - selectionEvaluated;
         if (holdoutEvaluated < 1)
             throw new InvalidOperationException("Need at least two evaluation draws to reserve a chronological holdout.");
 
         var matchLists = strategies.ToDictionary(s => s.Name, _ => new List<int>(evaluated));
+        var scoreZLists = strategies.ToDictionary(s => s.Name, _ => new List<double>(evaluated));
+        scoreZLists[EnsembleName] = new List<double>(evaluated);
         var ensembleMatches = new List<int>(evaluated);
         // Per step, per strategy: the score of every eligible ball and which balls were drawn,
         // kept so the information test can be run on whichever strategy is selected afterwards.
         var scoreSteps = strategies.ToDictionary(s => s.Name, _ => new List<InformationStep>(evaluated));
         scoreSteps[EnsembleName] = new List<InformationStep>(evaluated);
-        var hedge = strategies.ToDictionary(s => s.Name, _ => 1.0 / strategies.Count);
+        var hedge = strategies.ToDictionary(s => s.Name, _ => 1.0 / (strategies.Count + (includeOnlineInHedge ? 1 : 0)));
+        if (includeOnlineInHedge)
+            hedge[OnlineBallModel.StrategyName] = 1.0 / (strategies.Count + 1);
+        var walkForwardOnline = includeOnlineInHedge ? new OnlineBallModel() : null;
         var randomMatches = new List<int>(evaluated);
         var rng = new Random(randomSeed);
         var expectedMatches = new List<double>(evaluated);
         var expectedThreePlus = new List<double>(evaluated);
+        var groupResults = new List<GroupBacktest>();
 
-        for (int i = start; i < draws.Count; i++)
+        foreach (var group in DrawGroups.Build(draws).Where(g => g.Start >= start))
         {
+            int i = group.Start;
             ct.ThrowIfCancellationRequested();
             var prefix = new PrefixView(draws, i); // draws[0..i) only — the target draw is invisible
-            var actual = draws[i].Numbers;
             var fs = FeatureCalculator.Compute(
-                prefix, configuredPoolSize, poolExpansionDate, draws[i].Date);
-            onStep?.Invoke(i, fs, draws[i]);
+                prefix, configuredPoolSize, poolExpansionDate, draws[i].Date, ruleEras, includeTriples: false);
+            var matrix = PredictionEngine.FeatureMatrix(fs);
             double stepThreePlus = ThreePlusProbability(fs.Pool.NextPoolSize, fs.PickCount);
+            double groupChance = DrawGroups.AnyRoundProbability(group.Rounds.Select(_ => stepThreePlus));
 
-            var stepScores = new List<(ScoringStrategy Strategy, Dictionary<int, double> Scores, int Matches)>(strategies.Count);
+            var stepScores = new List<(ScoringStrategy Strategy, Dictionary<int, double> Scores, double Reward)>(strategies.Count + 1);
+            double Record(ScoringStrategy strategy, Dictionary<int, double> scores, int[] line,
+                List<int>? matches, List<double>? zs, List<InformationStep>? steps)
+            {
+                var roundMatches = group.Rounds.Select(r => CountMatches(line, r.Numbers)).ToArray();
+                var roundZ = group.Rounds.Select(r =>
+                    LearningSignals.ScoreZ(LearningSignals.Standardise(scores), r.Numbers)).ToArray();
+                matches?.AddRange(roundMatches);
+                zs?.AddRange(roundZ);
+                steps?.AddRange(group.Rounds.Select(r => InformationStep.From(scores, r.Numbers)));
+                groupResults.Add(new GroupBacktest(strategy.Name, draws[i].DrawNumber, draws[i].Date, i >= selectionCutoff,
+                    line, roundMatches, groupChance));
+                return roundMatches.Select((m, j) =>
+                    LearningSignals.Reward(roundZ[j], m >= 3, stepThreePlus)).Average();
+            }
             foreach (var strategy in strategies)
             {
-                var scores = PredictionEngine.ScoreNumbers(fs, strategy);
+                var scores = PredictionEngine.ScoreNumbers(matrix, strategy);
                 var result = PredictionEngine.GenerateFromScores(fs, scores, strategy);
-                int m = CountMatches(result.Numbers, actual);
-                matchLists[strategy.Name].Add(m);
-                stepScores.Add((strategy, scores, m));
-                scoreSteps[strategy.Name].Add(InformationStep.From(scores, actual));
+                double reward = Record(strategy, scores, result.Numbers, matchLists[strategy.Name],
+                    scoreZLists[strategy.Name], scoreSteps[strategy.Name]);
+                stepScores.Add((strategy, scores, reward));
+            }
+
+            (ScoringStrategy Strategy, Dictionary<int, double> Scores, double Reward)? onlineStep = null;
+            if (walkForwardOnline is not null && !hedge.ContainsKey(OnlineBallModel.StrategyName) == false)
+            {
+                var onlineStrat = walkForwardOnline.ToStrategy();
+                var onlineScores = PredictionEngine.ScoreNumbers(matrix, onlineStrat);
+                var onlineResult = PredictionEngine.GenerateFromScores(fs, onlineScores, onlineStrat);
+                onlineStep = (onlineStrat, onlineScores,
+                    Record(onlineStrat, onlineScores, onlineResult.Numbers, null, null, null));
             }
 
             // Hedge ensemble: predict with the weights learned from PAST draws only, then update.
-            var blended = PredictionEngine.BlendScores(
-                stepScores.Select(t => (t.Scores, hedge[t.Strategy.Name])));
-            double pairW = stepScores.Sum(t => hedge[t.Strategy.Name] * t.Strategy.PairWeight);
-            double penW = stepScores.Sum(t => hedge[t.Strategy.Name] * t.Strategy.PenaltyWeight);
-            var ensemblePrediction = PredictionEngine.GenerateFromScores(
-                fs, blended, new ScoringStrategy(EnsembleName, 0, 0, 0, 0, pairW, penW));
-            ensembleMatches.Add(CountMatches(ensemblePrediction.Numbers, actual));
-            scoreSteps[EnsembleName].Add(InformationStep.From(blended, actual));
+            var blendParts = stepScores.Select(t => (t.Scores, hedge[t.Strategy.Name])).ToList();
+            if (onlineStep is { } os)
+                blendParts.Add((os.Scores, hedge[OnlineBallModel.StrategyName]));
+            var blended = PredictionEngine.BlendScores(blendParts);
+            double pairW = stepScores.Sum(t => hedge[t.Strategy.Name] * t.Strategy.PairWeight) +
+                (onlineStep is { } os1 ? hedge[OnlineBallModel.StrategyName] * os1.Strategy.PairWeight : 0);
+            double penW = stepScores.Sum(t => hedge[t.Strategy.Name] * t.Strategy.PenaltyWeight) +
+                (onlineStep is { } os2 ? hedge[OnlineBallModel.StrategyName] * os2.Strategy.PenaltyWeight : 0);
+            var ensembleStrategy = new ScoringStrategy(EnsembleName, 0, 0, 0, 0, pairW, penW);
+            var ensemblePrediction = PredictionEngine.GenerateFromScores(fs, blended, ensembleStrategy);
+            Record(ensembleStrategy, blended, ensemblePrediction.Numbers, ensembleMatches,
+                scoreZLists[EnsembleName], scoreSteps[EnsembleName]);
+
+            foreach (var round in group.Rounds)
+                onStep?.Invoke(i++, fs, round);
+            onGroup?.Invoke(fs, group.Rounds);
+            walkForwardOnline?.UpdateGroup(matrix, group.Rounds.Select(r => r.Numbers).ToList());
 
             double norm = 0;
             foreach (var t in stepScores)
             {
-                double reward = LearningSignals.Reward(
-                    LearningSignals.ScoreZ(LearningSignals.Standardise(t.Scores), actual),
-                    t.Matches >= 3, stepThreePlus);
-                hedge[t.Strategy.Name] *= Math.Exp(HedgeEta * reward);
+                hedge[t.Strategy.Name] *= Math.Exp(HedgeEta * t.Reward);
                 norm += hedge[t.Strategy.Name];
             }
+            if (onlineStep is { } osUpdate)
+            {
+                hedge[OnlineBallModel.StrategyName] *= Math.Exp(HedgeEta * osUpdate.Reward);
+                norm += hedge[OnlineBallModel.StrategyName];
+            }
+            int totalHedgeCount = hedge.Count;
             if (norm <= 0 || double.IsNaN(norm) || double.IsInfinity(norm))
-                foreach (var s in strategies) hedge[s.Name] = 1.0 / strategies.Count;
+            {
+                foreach (var key in hedge.Keys.ToList()) hedge[key] = 1.0 / totalHedgeCount;
+            }
             else
-                foreach (var s in strategies) hedge[s.Name] /= norm;
+            {
+                foreach (var key in hedge.Keys.ToList()) hedge[key] /= norm;
+            }
 
             int pool = fs.Pool.NextPoolSize;
             int pickCount = fs.PickCount;
-            expectedMatches.Add((double)(pickCount * pickCount) / pool);
-            expectedThreePlus.Add(ThreePlusProbability(pool, pickCount));
-            randomMatches.Add(CountMatches(RandomSet(rng, pool, pickCount), actual));
-            onProgress?.Invoke(i - start + 1, evaluated);
+            var randomLine = RandomSet(rng, pool, pickCount);
+            foreach (var round in group.Rounds)
+            {
+                expectedMatches.Add((double)(pickCount * pickCount) / pool);
+                expectedThreePlus.Add(stepThreePlus);
+                randomMatches.Add(CountMatches(randomLine, round.Numbers));
+            }
+            onProgress?.Invoke(group.End - start, evaluated);
         }
 
         // Select a strategy using only the earlier part of the walk-forward window. The later
@@ -151,9 +215,17 @@ public static class Backtester
             new ScoringStrategy(EnsembleName, 0, 0, 0, 0, 0, 0),
             ensembleMatches.Take(selectionEvaluated).ToList()));
 
+        var selectionMeanScoreZ = scoreZLists.ToDictionary(
+            kv => kv.Key,
+            kv => kv.Value.Count >= selectionEvaluated && selectionEvaluated > 0
+                ? kv.Value.Take(selectionEvaluated).Average()
+                : 0.0);
+
         var selected = selectionResults
             .OrderByDescending(r => r.ThreePlusRate)
             .ThenByDescending(r => r.AvgMatches)
+            .ThenByDescending(r => r.RecencyWeightedAvg)
+            .ThenByDescending(r => selectionMeanScoreZ.GetValueOrDefault(r.Strategy.Name))
             .ThenBy(r => r.Strategy.Name)
             .First();
 
@@ -174,11 +246,13 @@ public static class Backtester
 
         // The strategy was frozen before the holdout, so a single exact binomial test is valid.
         // A normal approximation is unsafe here because three-plus hits are very rare.
-        var holdoutProbabilities = expectedThreePlus.Skip(selectionEvaluated).ToArray();
+        var heldGroups = groupResults.Where(g => g.Holdout && g.StrategyName == best.Strategy.Name).ToList();
+        var holdoutProbabilities = heldGroups.Select(g => g.Chance).ToArray();
+        int groupHits = heldGroups.Count(g => g.ThreePlus);
         bool singleEra = holdoutProbabilities.Distinct().Count() == 1;
         double pValue = singleEra
-            ? StatFunctions.BinomialUpperTail(best.Evaluated, best.ThreePlusHits, randomThreePlusProbability)
-            : StatFunctions.PoissonBinomialUpperTail(holdoutProbabilities, best.ThreePlusHits);
+            ? StatFunctions.BinomialUpperTail(heldGroups.Count, groupHits, holdoutProbabilities[0])
+            : StatFunctions.PoissonBinomialUpperTail(holdoutProbabilities, groupHits);
         string hitTest = singleEra ? "binomial" : "Poisson-binomial";
 
         var bestSteps = scoreSteps[best.Strategy.Name];
@@ -208,10 +282,17 @@ public static class Backtester
             "Repeated historical checks are exploratory, not independent evidence of an edge.";
         if (randomExpectedThreePlusHits < 10)
             verdict += " Fewer than 10 random three-plus hits are expected on this holdout; precision is limited.";
+        if (draws.Any(d => d.Grouped))
+            verdict = $"Exploratory historical recalculation. No demonstrated edge. " +
+                $"One frozen line per group: {groupHits} 3+ group successes in {heldGroups.Count} holdout groups; " +
+                $"expected chance hits {holdoutProbabilities.Sum():0.####}; exact upper-tail {hitTest} p={pValue:0.######}. " +
+                "Per-round results are reported separately. Unknown legacy round order is not inferred. " +
+                "Only a predeclared prospective trial can demonstrate an edge.";
 
-        var pool2 = PoolInfo.Detect(draws, configuredPoolSize, poolExpansionDate);
+        var pool2 = PoolInfo.Detect(draws, configuredPoolSize, poolExpansionDate, ruleEras: ruleEras);
         return new BacktestReport
         {
+            Groups = groupResults,
             Strategies = results,
             SelectionStrategies = selectionResults,
             Best = best,
@@ -231,6 +312,9 @@ public static class Backtester
             AvgMatchesZ = avgMatchesZ,
         };
     }
+
+    public static int SelectionCutoff(IReadOnlyList<DrawEvent> draws, int evalWindow, int warmup) =>
+        DrawGroups.BoundaryAtOrAfter(draws, SelectionCutoff(draws.Count, evalWindow, warmup));
 
     public static int SelectionCutoff(int drawCount, int evalWindow, int warmup)
     {
