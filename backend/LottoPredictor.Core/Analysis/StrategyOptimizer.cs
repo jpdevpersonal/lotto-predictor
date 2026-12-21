@@ -78,7 +78,7 @@ public static class StrategyOptimizer
             return GenerateCandidates(initialSeeds, generation);
 
         int maxTrainSteps = Math.Min(evalWindow, 300);
-        int start = Math.Max(warmup, trainingPrefix.Count - maxTrainSteps);
+        int start = DrawGroups.BoundaryAtOrAfter(trainingPrefix, Math.Max(warmup, trainingPrefix.Count - maxTrainSteps));
         int stepCount = trainingPrefix.Count - start;
         if (stepCount < 2)
             return GenerateCandidates(initialSeeds, generation);
@@ -87,7 +87,8 @@ public static class StrategyOptimizer
         for (int i = start; i < trainingPrefix.Count; i++)
         {
             ct.ThrowIfCancellationRequested();
-            var prefix = Backtester.Prefix(trainingPrefix, i);
+            int groupStart = DrawGroups.Build(trainingPrefix).Single(g => g.Start <= i && g.End > i).Start;
+            var prefix = Backtester.Prefix(trainingPrefix, groupStart);
             var fs = FeatureCalculator.Compute(
                 prefix, configuredPoolSize, poolExpansionDate, trainingPrefix[i].Date, ruleEras, includeTriples: false);
             var matrix = PredictionEngine.FeatureMatrix(fs);

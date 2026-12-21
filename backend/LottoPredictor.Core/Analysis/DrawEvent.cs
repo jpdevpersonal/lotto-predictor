@@ -9,7 +9,10 @@ public sealed record DrawEvent(
     int[] Numbers,
     int? Bonus = null,
     string? Machine = null,
-    string? BallSet = null);
+    string? BallSet = null,
+    int? Round = null,
+    int ExpectedRounds = 1,
+    bool Grouped = false);
 
 public sealed record PoolRule(DateOnly EffectiveFrom, int PoolSize);
 

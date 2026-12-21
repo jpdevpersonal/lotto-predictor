@@ -362,6 +362,7 @@ public class PredictionService(
     /// (everything up to its cutoff sequence), so the numbers shown match what the model saw.</summary>
     private IReadOnlyList<NumberExplanationDto>? BuildExplanation(Prediction prediction)
     {
+        if (prediction.Invalid) return null;
         var snapshot = analysis.GetCachedSnapshot();
         if (snapshot is null) return null;
         var prefix = snapshot.Draws.Where(d => d.Sequence <= prediction.CutoffSequence).ToList();
@@ -404,7 +405,10 @@ public class PredictionService(
         ToEvaluationDtos(p),
         explanation,
         p.PortfolioId,
-        p.PortfolioRank);
+        p.PortfolioRank,
+        p.Invalid,
+        p.Evaluations.Count > 0 && p.Evaluations.Count >= p.Evaluations.Max(e => e.EvaluatedDraw.ExpectedRounds ?? 1)
+            ? p.Evaluations.Any(e => e.Matches >= 3) : null);
 
     private static IReadOnlyList<PredictionEvaluationDto> ToEvaluationDtos(Prediction prediction)
     {
@@ -416,9 +420,7 @@ public class PredictionService(
             .Select(evaluation => new PredictionEvaluationDto(
                 evaluation.EvaluatedDrawId,
                 evaluation.EvaluatedDraw.DrawNumber,
-                prediction.Evaluations.Count(other =>
-                    other.EvaluatedDraw.DrawNumber == evaluation.EvaluatedDraw.DrawNumber &&
-                    other.EvaluatedDraw.Sequence <= evaluation.EvaluatedDraw.Sequence),
+                evaluation.EvaluatedDraw.Round,
                 evaluation.ActualNumbersCsv.Split(',').Select(int.Parse).ToArray(),
                 evaluation.Matches,
                 evaluation.EvaluatedDraw.Bonus,

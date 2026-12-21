@@ -270,6 +270,7 @@ public static class PredictionEngine
                         bestSynergy = syn;
                         Array.Copy(trial, best, pickCount);
                         improved = true;
+                        break; // The challenger is now in the set; do not insert it a second time.
                     }
                 }
             }

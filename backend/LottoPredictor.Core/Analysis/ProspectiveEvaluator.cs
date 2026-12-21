@@ -5,7 +5,7 @@ public sealed record ProspectiveOutcome(
     string StrategyName,
     string Kind,
     int CutoffSequence,
-    int Matches,
+    double Matches,
     bool ThreePlus,
     double ScoreZ,
     double Reward,

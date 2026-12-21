@@ -25,7 +25,9 @@ public record DrawDto(
     int[] LuckyStars,
     string Machine,
     string BallSet,
-    string Source);
+    string Source,
+    int? Round = null,
+    int? ExpectedRounds = null);
 
 public record AddDrawRequest(
     int[] Numbers, int? Bonus = null, int[]? LuckyStars = null, int? DrawNumber = null, string? Date = null);
@@ -70,7 +72,7 @@ public record NumberExplanationDto(
 public record PredictionEvaluationDto(
     int EvaluatedDrawId,
     int DrawNumber,
-    int Round,
+    int? Round,
     int[] ActualNumbers,
     int Matches,
     int? Bonus,
@@ -95,7 +97,9 @@ public record PredictionDto(
     IReadOnlyList<PredictionEvaluationDto> Evaluations,
     IReadOnlyList<NumberExplanationDto>? Explanation,
     string? PortfolioId = null,
-    int? PortfolioRank = null);
+    int? PortfolioRank = null,
+    bool Invalid = false,
+    bool? GroupThreePlus = null);
 
 public record PortfolioLineDto(
     int Rank,
@@ -257,7 +261,8 @@ public record ProspectiveLearningDto(
     IReadOnlyList<ProspectiveRecordDto> Leaderboard,
     IReadOnlyList<ProspectiveSeriesDto> Series,
     OnlineModelDto? OnlineModel,
-    string? LastError);
+    string? LastError,
+    Analysis.ConfirmationResult? Confirmation = null);
 
 public record SelectionDto(
     string ActiveName,

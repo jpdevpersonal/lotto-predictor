@@ -67,19 +67,22 @@ public static class StatFunctions
     public static double BinomialUpperTail(int trials, int hits, double probability)
     {
         if (trials < 0) throw new ArgumentOutOfRangeException(nameof(trials));
+        if (!double.IsFinite(probability) || probability < 0 || probability > 1)
+            throw new ArgumentOutOfRangeException(nameof(probability));
         if (hits <= 0) return 1.0;
         if (hits > trials || probability <= 0) return 0.0;
         if (probability >= 1) return 1.0;
 
-        double term = Math.Exp(LogChoose(trials, hits) + hits * Math.Log(probability) +
-            (trials - hits) * Log1p(-probability));
+        double term = LogChoose(trials, hits) + hits * Math.Log(probability) +
+            (trials - hits) * Log1p(-probability);
         double sum = term;
         for (int k = hits + 1; k <= trials; k++)
         {
-            term *= (double)(trials - k + 1) / k * probability / (1.0 - probability);
-            sum += term;
+            term += Math.Log((double)(trials - k + 1) / k) + Math.Log(probability) - Log1p(-probability);
+            double max = Math.Max(sum, term);
+            sum = max + Log1p(Math.Exp(Math.Min(sum, term) - max));
         }
-        return Math.Clamp(sum, 0.0, 1.0);
+        return Math.Clamp(Math.Exp(sum), 0.0, 1.0);
     }
 
     private static double LogChoose(int n, int k)

@@ -68,9 +68,11 @@ public class DrawService : IDrawService
                     $"{DateTime.UtcNow:O} {ex.GetType().Name}: {ex.Message}", ct);
                 await db.SaveChangesAsync(ct);
             }
-            catch (Exception) when (!ct.IsCancellationRequested)
+            catch (Exception stateError) when (!ct.IsCancellationRequested)
             {
-                // Learning state is best-effort; the draw itself is already saved.
+                throw new InvalidOperationException(
+                    "Result saved, but learning failed and its failure could not be recorded.",
+                    new AggregateException(ex, stateError));
             }
         }
     }
@@ -179,37 +181,49 @@ public class DrawService : IDrawService
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         var latest = await db.Draws.OrderByDescending(draw => draw.Sequence).FirstOrDefaultAsync(ct)
             ?? throw new InvalidOperationException("No existing draw is available.");
-        int existingRounds = await db.Draws.CountAsync(draw => draw.DrawNumber == latest.DrawNumber, ct);
+        int existingRounds = await db.Draws.CountAsync(draw =>
+            draw.DrawNumber == latest.DrawNumber && draw.Date == latest.Date, ct);
         if (existingRounds >= lottery.RoundCount)
             throw new ValidationFailedException([$"The latest draw already has {lottery.RoundCount} rounds."]);
+        int groupStart = await db.Draws.Where(d => d.DrawNumber == latest.DrawNumber && d.Date == latest.Date)
+            .MinAsync(d => d.Sequence, ct);
 
         var draw = new Draw
         {
             Sequence = latest.Sequence + 1,
             DrawNumber = latest.DrawNumber,
+            Round = latest.Round.HasValue ? existingRounds + 1 : null,
+            ExpectedRounds = lottery.RoundCount,
             Date = latest.Date,
             Machine = $"Manual Round {existingRounds + 1}",
             BallSet = latest.BallSet,
             Source = "manual",
+            RecordedUtc = DateTime.UtcNow,
         };
         draw.SetNumbers(request.Numbers);
         draw.Bonus = request.Bonus;
         SetLuckyStars(draw, request.LuckyStars);
         db.Draws.Add(draw);
+        bool changesCompletedLegacyGroup = latest.ExpectedRounds != lottery.RoundCount;
+        latest.ExpectedRounds = lottery.RoundCount;
+        if (changesCompletedLegacyGroup)
+            await new ShadowLedger(db, lottery, options).MarkStaleAsync(groupStart, ct);
 
         await db.SaveChangesAsync(ct);
 
         var outstanding = await db.Predictions
             .Include(prediction => prediction.Evaluations)
             .Where(prediction =>
-                (prediction.Matches == null && prediction.CutoffSequence < draw.Sequence) ||
+                (prediction.Matches == null && prediction.CutoffSequence < groupStart) ||
                 prediction.Evaluations.Any(evaluation =>
-                    evaluation.EvaluatedDraw.DrawNumber == draw.DrawNumber))
+                    evaluation.EvaluatedDraw.DrawNumber == draw.DrawNumber && evaluation.EvaluatedDraw.Date == draw.Date))
             .ToListAsync(ct);
         AddPredictionEvaluations(db, outstanding, draw, lottery);
 
         await db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
+        if (changesCompletedLegacyGroup)
+            await RunLedgerAsync(ledger => ledger.OnDrawEditedAsync(latest, ct), ct);
         await RunLedgerAsync(ledger => ledger.OnDrawsAddedAsync([draw], ct), ct);
 
         analysis.Invalidate();
@@ -226,6 +240,10 @@ public class DrawService : IDrawService
         await using var db = await contextFactory.CreateDbContextAsync(ct);
         var draw = await db.Draws.FirstOrDefaultAsync(item => item.Id == id, ct)
             ?? throw new KeyNotFoundException($"Draw {id} was not found.");
+        if (lottery == LotteryProfile.UkLotto &&
+            (request.DrawNumber.HasValue && request.DrawNumber.Value != draw.DrawNumber ||
+             request.Date is not null && ParseDate(request.Date) != draw.Date))
+            throw new ValidationFailedException(["UK Lotto group identity is immutable; correct its numbers, not its draw number or date."]);
         draw.SetNumbers(request.Numbers);
         draw.Bonus = request.Bonus;
         if (lottery.BonusSharesMainPool)
@@ -246,9 +264,11 @@ public class DrawService : IDrawService
             .ToListAsync(ct);
         UpdatePredictionEvaluations(evaluatedPredictions, draw, lottery);
 
+        var repair = new ShadowLedger(db, lottery, options);
+        await repair.MarkStaleAsync(draw.Sequence, ct);
         await db.SaveChangesAsync(ct);
-        await RunLedgerAsync(ledger => ledger.OnDrawEditedAsync(draw, ct), ct);
         analysis.Invalidate();
+        await RunLedgerAsync(ledger => ledger.OnDrawEditedAsync(draw, ct), ct);
         return ToDto(draw);
     }
 
@@ -282,16 +302,27 @@ public class DrawService : IDrawService
                 $"Draw date {drawDate:yyyy-MM-dd} is before the latest recorded draw date {last:yyyy-MM-dd}. " +
                 "Backdated results must be imported in chronological order."]);
         var resolvedDrawNumber = drawNumber ?? maxDrawNumber + 1;
+        if (await db.Draws.AnyAsync(d => d.DrawNumber == resolvedDrawNumber && d.Date == drawDate, ct))
+            throw new ValidationFailedException(["Draw number already exists. Use Add Missing Round or correct the existing result."]);
+        if (lottery == LotteryProfile.UkLotto)
+        {
+            var history = await db.Draws.AsNoTracking().OrderBy(d => d.Sequence).ToListAsync(ct);
+            if (DrawGroups.Build(ShadowLedger.MainEvents(history, lottery)).Any(g => !g.Complete))
+                throw new ValidationFailedException(["Complete the pending draw group before adding another draw."]);
+        }
         var added = rounds.Select((numbers, index) =>
         {
             var draw = new Draw
             {
                 Sequence = maxSequence + index + 1,
                 DrawNumber = resolvedDrawNumber,
+                Round = index + 1,
+                ExpectedRounds = lottery.RoundCount,
                 Date = drawDate,
                 Machine = $"Manual Round {index + 1}",
                 BallSet = "",
                 Source = "manual",
+                RecordedUtc = DateTime.UtcNow,
                 Bonus = bonuses[index],
             };
             draw.SetNumbers(numbers);
@@ -459,5 +490,5 @@ public class DrawService : IDrawService
 
     internal static DrawDto ToDto(Draw d) => new(
         d.Id, d.Sequence, d.DrawNumber, d.Date.ToString("yyyy-MM-dd"),
-        d.Numbers(), d.Bonus, d.BonusNumbers(), d.Machine, d.BallSet, d.Source);
+        d.Numbers(), d.Bonus, d.BonusNumbers(), d.Machine, d.BallSet, d.Source, d.Round, d.ExpectedRounds);
 }

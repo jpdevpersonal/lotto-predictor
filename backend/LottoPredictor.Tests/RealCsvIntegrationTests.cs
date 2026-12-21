@@ -24,9 +24,7 @@ public class RealCsvIntegrationTests
         var path = FindCsv();
         Assert.True(path is not null, "numbers.csv not found in any parent directory");
         using var reader = new StreamReader(path!);
-        return new CsvImporter().Parse(reader)
-            .Select(d => new DrawEvent(d.Sequence, d.DrawNumber, d.Date, d.Numbers(), d.Bonus, d.Machine, d.BallSet))
-            .ToList();
+        return ShadowLedger.MainEvents(new CsvImporter().Parse(reader), LotteryProfile.UkLotto);
     }
 
     [Fact]

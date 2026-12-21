@@ -132,7 +132,7 @@ public sealed class ServiceTests : IDisposable
             _drawService.UpdateDrawAsync(latest.Id, new UpdateDrawRequest(
                 latest.Numbers, Date: "2020-01-01")));
 
-        Assert.Contains("chronological neighbours", exception.Message);
+        Assert.Contains("group identity is immutable", exception.Message);
     }
 
     [Fact]
@@ -234,8 +234,15 @@ public sealed class ServiceTests : IDisposable
     public async Task Statistics_returns_same_day_legacy_rounds_with_different_draw_numbers()
     {
         SeedDraws(200);
-        var first = await _drawService.AddDrawAsync(new AddDrawRequest([5, 10, 15, 20, 25, 59]));
-        var second = await _drawService.AddDrawAsync(new AddDrawRequest([3, 12, 21, 30, 39, 48]));
+        var first = new Draw { Sequence = 201, DrawNumber = 201, Date = new DateOnly(2026, 12, 21) };
+        var second = new Draw { Sequence = 202, DrawNumber = 202, Date = first.Date };
+        first.SetNumbers([5, 10, 15, 20, 25, 59]);
+        second.SetNumbers([3, 12, 21, 30, 39, 48]);
+        using (var db = _factory.CreateDbContext())
+        {
+            db.Draws.AddRange(first, second);
+            db.SaveChanges();
+        }
         var statistics = new StatisticsService(_analysis, _drawService);
 
         await _analysis.RecalculateAsync();
@@ -243,7 +250,7 @@ public sealed class ServiceTests : IDisposable
 
         Assert.NotEqual(first.DrawNumber, second.DrawNumber);
         Assert.Equal([first.Id, second.Id], result.LatestRounds.Select(round => round.Id));
-        Assert.All(result.LatestRounds, round => Assert.Equal(second.Date, round.Date));
+        Assert.All(result.LatestRounds, round => Assert.Equal(second.Date.ToString("yyyy-MM-dd"), round.Date));
     }
 
     [Fact]
@@ -320,10 +327,12 @@ public sealed class ServiceTests : IDisposable
         Assert.Equal(201, status.DrawCount);
         Assert.Equal(200, status.AnalyzedDrawCount);
         await Assert.ThrowsAsync<AnalysisRequiredException>(() => _predictionService.GenerateAsync());
+        await Assert.ThrowsAsync<AnalysisRequiredException>(() => _analysis.RecalculateAsync());
+        await _drawService.AddLatestRoundAsync(new AddDrawRequest([7, 8, 9, 10, 11, 12]));
         var after = await _analysis.RecalculateAsync();
 
         Assert.Equal(200, before.Draws.Count);
-        Assert.Equal(201, after.Draws.Count);
+        Assert.Equal(202, after.Draws.Count);
         Assert.Equal(before.Features.For(1).TotalCount + 1, after.Features.For(1).TotalCount);
         Assert.False((await _analysis.GetStatusAsync()).NeedsRecalculation);
     }
@@ -583,7 +592,9 @@ public sealed class ServiceTests : IDisposable
         var evaluated = (await _predictionService.GetHistoryAsync()).Single(item => item.Id == prediction.Id);
         Assert.Equal(4, evaluated.Matches);
         Assert.Equal(corrected.OrderBy(number => number), evaluated.ActualNumbers);
-        Assert.Equal(201, (await _analysis.RecalculateAsync()).Draws.Count);
+        await Assert.ThrowsAsync<AnalysisRequiredException>(() => _analysis.RecalculateAsync());
+        await _drawService.AddLatestRoundAsync(new AddDrawRequest([7, 8, 9, 10, 11, 12]));
+        Assert.Equal(202, (await _analysis.RecalculateAsync()).Draws.Count);
     }
 
     [Fact]
@@ -610,11 +621,12 @@ public sealed class ServiceTests : IDisposable
     public async Task Prediction_made_after_result_is_not_evaluated_against_it()
     {
         SeedDraws(200);
-        await _drawService.AddDrawAsync(new AddDrawRequest([1, 2, 3, 4, 5, 6]));
+        await _drawService.AddDrawRoundsAsync(new AddDrawRoundsRequest(
+            [[1, 2, 3, 4, 5, 6], [7, 8, 9, 10, 11, 12]]));
         var prediction = await GenerateFromCurrentAnalysisAsync();
 
         Assert.Null(prediction.Matches);
-        Assert.Equal(201, prediction.CutoffSequence);
+        Assert.Equal(202, prediction.CutoffSequence);
     }
 
     [Fact]

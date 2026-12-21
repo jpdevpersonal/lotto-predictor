@@ -14,6 +14,7 @@ public class LottoDbContext(DbContextOptions<LottoDbContext> options) : DbContex
     public DbSet<HedgeWeightState> HedgeWeightStates => Set<HedgeWeightState>();
     public DbSet<OnlineModelState> OnlineModelStates => Set<OnlineModelState>();
     public DbSet<LearningStateEntry> LearningStateEntries => Set<LearningStateEntry>();
+    public DbSet<ShadowRoundEvaluation> ShadowRoundEvaluations => Set<ShadowRoundEvaluation>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -35,8 +36,12 @@ public class LottoDbContext(DbContextOptions<LottoDbContext> options) : DbContex
             .OnDelete(DeleteBehavior.Cascade);
         modelBuilder.Entity<StrategyPerformanceLog>().HasIndex(l => l.DrawCount);
         modelBuilder.Entity<ShadowPrediction>()
-            .HasIndex(s => new { s.StrategyName, s.CutoffSequence }).IsUnique();
+            .HasIndex(s => new { s.StrategyName, s.CutoffSequence }).IsUnique().HasFilter("\"Invalid\" = 0");
         modelBuilder.Entity<ShadowPrediction>().HasIndex(s => s.CutoffSequence);
+        modelBuilder.Entity<ShadowPrediction>().HasMany(s => s.Rounds).WithOne()
+            .HasForeignKey(r => r.ShadowPredictionId);
+        modelBuilder.Entity<ShadowRoundEvaluation>()
+            .HasIndex(r => new { r.ShadowPredictionId, r.DrawId }).IsUnique();
         modelBuilder.Entity<HedgeWeightState>().HasIndex(h => h.StrategyName).IsUnique();
         modelBuilder.Entity<OnlineModelState>().HasIndex(m => m.Name).IsUnique();
         modelBuilder.Entity<LearningStateEntry>().HasKey(e => e.Key);

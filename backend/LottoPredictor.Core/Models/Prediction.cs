@@ -17,6 +17,7 @@ public class Prediction
     public int CutoffDrawNumber { get; set; }
     public string ModelVersion { get; set; } = "";
     public string StrategyName { get; set; } = "";
+    public bool Invalid { get; set; }
 
     /// <summary>Set when the line belongs to a persisted K-line portfolio.</summary>
     public string? PortfolioId { get; set; }

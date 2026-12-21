@@ -260,7 +260,7 @@ export default function DrawHistory({ lottery }: { lottery: LotteryProfile }) {
                   return (
                     <tr key={draw.id}>
                       <td>
-                        {isEditing ? (
+                        {isEditing && lottery.roundCount === 1 ? (
                           <input
                             type="number"
                             min={1}
@@ -276,7 +276,7 @@ export default function DrawHistory({ lottery }: { lottery: LotteryProfile }) {
                         )}
                       </td>
                       <td>
-                        {isEditing ? (
+                        {isEditing && lottery.roundCount === 1 ? (
                           <input
                             type="date"
                             className="compact-text-input"
@@ -288,7 +288,7 @@ export default function DrawHistory({ lottery }: { lottery: LotteryProfile }) {
                           draw.date
                         )}
                       </td>
-                      <td>{draw.machine || "—"}</td>
+                      <td>{draw.round ?? "Order unverified"}{draw.machine ? ` (${draw.machine})` : ""}</td>
                       <td>
                         {isEditing ? (
                           <div className="compact-number-inputs">

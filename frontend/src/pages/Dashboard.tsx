@@ -336,9 +336,9 @@ export default function Dashboard({
         </p>
         {latestRounds.length > 0 ? (
           <div className="latest-rounds">
-            {latestRounds.map((round, index) => (
+            {latestRounds.map((round) => (
               <div className="latest-round" key={round.id}>
-                <span className="round-label">Round {index + 1}</span>
+                <span className="round-label">Round {round.round ?? "(order unverified)"}</span>
                 <Balls numbers={round.numbers} />
                 {round.luckyStars.length > 0 && (
                   <Balls numbers={round.luckyStars} stars />
@@ -474,7 +474,7 @@ export default function Dashboard({
                   className={`verdict compact${portfolio.bestMatches >= 3 ? " hit" : ""}`}
                 >
                   Result: best line #{portfolio.bestMatchesRank} matched{" "}
-                  {portfolio.bestMatches} in round {portfolio.bestMatchesRound}
+                  {portfolio.bestMatches} in round {portfolio.bestMatchesRound ?? "(order unverified)"}
                   {portfolio.bestMatches >= 3
                     ? " — 3+ hit."
                     : " — no 3+ hit this draw."}
@@ -572,9 +572,9 @@ export default function Dashboard({
                   <span
                     key={evaluation.evaluatedDrawId}
                     className={`line-score${evaluation.matches >= 3 ? " hit" : ""}`}
-                    title={`Round ${evaluation.round}: ${evaluation.actualNumbers.join(" ")}`}
+                    title={`Round ${evaluation.round ?? "(order unverified)"}: ${evaluation.actualNumbers.join(" ")}`}
                   >
-                    R{evaluation.round}: {evaluation.matches}
+                    R{evaluation.round ?? "?"}: {evaluation.matches}
                   </span>
                 ))}
                 {line.score != null && (
@@ -903,12 +903,12 @@ export default function Dashboard({
                   <td>{p.createdUtc.replace("T", " ").slice(0, 16)}</td>
                   <td>{p.numbers.join(" ")}</td>
                   <td>#{p.cutoffDrawNumber}</td>
-                  <td>{p.modelVersion}</td>
+                  <td>{p.modelVersion}{p.invalid && <div className="muted">Invalidated inputs; audit only</div>}</td>
                   <td>
                     {p.evaluations.length > 0
                       ? p.evaluations.map((evaluation) => (
                           <div key={evaluation.evaluatedDrawId}>
-                            Round {evaluation.round}:{" "}
+                            Round {evaluation.round ?? "(order unverified)"}:{" "}
                             {evaluation.actualNumbers.join(" ")}
                             {evaluation.bonus != null
                               ? ` + bonus ${evaluation.bonus}`
@@ -926,7 +926,7 @@ export default function Dashboard({
                     {p.evaluations.length > 0
                       ? p.evaluations.map((evaluation) => (
                           <div key={evaluation.evaluatedDrawId}>
-                            Round {evaluation.round}: {evaluation.matches} main
+                            Round {evaluation.round ?? "(order unverified)"}: {evaluation.matches} main
                             {evaluation.bonusMatches
                               ? ` + ${evaluation.bonusMatches} bonus`
                               : ""}
@@ -936,6 +936,9 @@ export default function Dashboard({
                           </div>
                         ))
                       : (p.matches ?? "pending")}
+                    {lottery.roundCount > 1 && (
+                      <div>Group 3+: {p.groupThreePlus === null ? "pending" : p.groupThreePlus ? "hit" : "miss"}</div>
+                    )}
                   </td>
                 </tr>
               ))}

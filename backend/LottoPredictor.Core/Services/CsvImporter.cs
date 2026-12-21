@@ -20,11 +20,10 @@ public interface IEuroMillionsCsvImporter
 /// Notes discovered by inspecting the file:
 /// - Headers and values carry leading/trailing padding spaces; everything is trimmed.
 /// - Rows are ordered newest-first.
-/// - Draw numbers 3179+ appear TWICE with different number sets, machines and ball sets:
-///   from that point the operator ran two independent machine draws per event. Both rows are
-///   genuine samples from the same ball pool, so BOTH are kept as separate draw events.
-///   Nothing is discarded. Chronological order within a shared draw number preserves the
-///   file's own ordering (the row printed lower in the newest-first file is treated as earlier).
+/// - Draw numbers 3179+ appear TWICE with different number sets, machines and ball sets.
+///   Both rows are retained as rounds of a group. Independence is an odds assumption, not
+///   something established by the file format.
+///   Nothing is discarded. File position is not evidence of round order.
 /// </summary>
 public class CsvImporter : ICsvImporter
 {
@@ -70,16 +69,33 @@ public class CsvImporter : ICsvImporter
                 Machine = index.TryGetValue("Machine", out var mi) ? fields[mi].Trim() : "",
                 BallSet = index.TryGetValue("Set", out var si) ? fields[si].Trim() : "",
                 Source = "csv",
+                Round = index.ContainsKey("Round") ? GetInt("Round") : null,
+                ExpectedRounds = index.ContainsKey("ExpectedRounds") ? GetInt("ExpectedRounds") : null,
             };
             draw.SetNumbers(numbers);
             rows.Add((draw, fileIndex));
             fileIndex++;
         }
 
-        // Oldest first; within a duplicated draw number, reverse of file order (file is newest-first).
+        foreach (var group in rows.GroupBy(r => (r.Draw.DrawNumber, r.Draw.Date)))
+        {
+            var rounds = group.Select(r => r.Draw).ToList();
+            int expected = rounds.Max(r => r.ExpectedRounds ?? rounds.Count);
+            if (expected is < 1 or > 2 || rounds.Count > expected ||
+                rounds.Select(r => r.Date).Distinct().Count() != 1 ||
+                rounds.Any(r => r.Round is < 1 || r.Round > expected) ||
+                rounds.Where(r => r.Round.HasValue).Select(r => r.Round).Distinct().Count() !=
+                    rounds.Count(r => r.Round.HasValue))
+                throw new InvalidDataException($"Invalid round identities for draw {group.Key}.");
+            foreach (var draw in rounds) draw.ExpectedRounds = expected;
+        }
+
+        // Stable storage order only; unknown identities remain null.
         var ordered = rows
-            .OrderBy(r => r.Draw.DrawNumber)
-            .ThenByDescending(r => r.FileIndex)
+            .OrderBy(r => r.Draw.Date)
+            .ThenBy(r => r.Draw.DrawNumber)
+            .ThenBy(r => r.Draw.Round)
+            .ThenBy(r => string.Join(",", r.Draw.Numbers()))
             .Select(r => r.Draw)
             .ToList();
         for (int i = 0; i < ordered.Count; i++) ordered[i].Sequence = i + 1;

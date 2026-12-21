@@ -56,6 +56,8 @@ export interface DrawDto {
   machine: string;
   ballSet: string;
   source: string;
+  round: number | null;
+  expectedRounds: number | null;
 }
 
 export interface DrawHistoryDto {
@@ -82,7 +84,7 @@ export interface NumberExplanationDto {
 export interface PredictionEvaluationDto {
   evaluatedDrawId: number;
   drawNumber: number;
-  round: number;
+  round: number | null;
   actualNumbers: number[];
   matches: number;
   bonus: number | null;
@@ -109,6 +111,8 @@ export interface PredictionDto {
   explanation: NumberExplanationDto[] | null;
   portfolioId: string | null;
   portfolioRank: number | null;
+  invalid: boolean;
+  groupThreePlus: boolean | null;
 }
 
 export interface PortfolioLineDto {
@@ -323,4 +327,19 @@ export interface ProspectiveLearningDto {
   series: ProspectiveSeriesDto[];
   onlineModel: OnlineModelDto | null;
   lastError: string | null;
+  confirmation: ConfirmationResult | null;
+}
+
+export interface ConfirmationResult {
+  rulesVersion: string;
+  challenger: string;
+  reviewSize: number;
+  alpha: number;
+  sampleSize: number;
+  hits: number;
+  expectedChanceHits: number;
+  pValue: number | null;
+  test: string | null;
+  passed: boolean;
+  verdict: string;
 }

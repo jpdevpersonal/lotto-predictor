@@ -58,6 +58,8 @@ public class AnalysisOptions
 {
     public int BacktestEvalWindow { get; set; } = 1000;
     public int BacktestWarmup { get; set; } = 150;
+    public int ConfirmationReviewSize { get; set; } = 500;
+    public double ConfirmationAlpha { get; set; } = 0.01;
 
     // Prospective learning (shadow ledger). See README "How learning works".
     public double HedgeEta { get; set; } = Backtester.HedgeEta;
@@ -127,14 +129,17 @@ public class AnalysisService : IAnalysisService
         var state = profileStates.GetOrAdd(lotterySelection.Current.Key, _ => new ProfileAnalysisState());
         await using var db = await contextFactory.CreateDbContextAsync(ct);
         int drawCount = await db.Draws.CountAsync(ct);
+        bool stale = await db.LearningStateEntries.AnyAsync(e => e.Key == ShadowLedger.StateStale, ct);
+        string? repairError = stale ? await db.LearningStateEntries
+            .Where(e => e.Key == ShadowLedger.StateLastError).Select(e => e.Value).FirstOrDefaultAsync(ct) : null;
         lock (state.Sync)
             return new AnalysisStatusDto(
                 state.Snapshot is not null,
-                state.Snapshot is null || state.Revision != state.AnalyzedRevision ||
+                stale || state.Snapshot is null || state.Revision != state.AnalyzedRevision ||
                     state.Snapshot.Draws.Count != drawCount,
                 state.IsCalculating, state.UseAllHistory, drawCount,
                 state.Snapshot?.Draws.Count ?? 0, drawCount > options.BacktestWarmup + 2,
-                state.ProgressPercent, state.ProgressStage);
+                state.ProgressPercent, repairError ?? state.ProgressStage);
     }
 
     public async Task<AnalysisSnapshot> GetSnapshotAsync(
@@ -178,6 +183,7 @@ public class AnalysisService : IAnalysisService
         try
         {
             await using var db = await contextFactory.CreateDbContextAsync(ct);
+            await using var transaction = await db.Database.BeginTransactionAsync(ct);
             var draws = await db.Draws.AsNoTracking()
                 .OrderBy(d => d.Sequence)
                 .ToListAsync(ct);
@@ -187,10 +193,9 @@ public class AnalysisService : IAnalysisService
                 throw new AnalysisRequiredException(
                     $"More than {options.BacktestWarmup + 2} draws are needed to recalculate.");
 
-            var events = draws
-                .Select(d => new DrawEvent(d.Sequence, d.DrawNumber, d.Date, d.Numbers(),
-                    lottery.BonusSharesMainPool ? d.Bonus : null, d.Machine, d.BallSet))
-                .ToList();
+            var events = ShadowLedger.MainEvents(draws, lottery);
+            if (DrawGroups.Build(events).Any(g => !g.Complete))
+                throw new AnalysisRequiredException("The UK Lotto group is pending. Save its missing round before recalculating.");
 
             var features = FeatureCalculator.Compute(
                 events, lottery.MainPoolSize, lottery.MainPoolExpansionDate,
@@ -208,9 +213,17 @@ public class AnalysisService : IAnalysisService
             int latestSequence = events[^1].Sequence;
             int evalWindow = useAllHistory ? drawCount : options.BacktestEvalWindow;
             var ledger = new ShadowLedger(db, lottery, options);
+            string? staleFrom = await ledger.GetStateAsync(ShadowLedger.StateStale, ct);
+            if (staleFrom is not null)
+            {
+                // Retry audit invalidation too, in case the post-commit correction hook failed.
+                var corrected = draws.First(d => d.Sequence == int.Parse(staleFrom, CultureInfo.InvariantCulture));
+                await ledger.OnDrawEditedAsync(corrected, ct);
+                await ledger.ResetDerivedStateAsync(ct);
+            }
             var (generation, generationIsNew) = await ResolveGenerationAsync(ledger, latestSequence, ct);
             int selectionCutoff = Backtester.SelectionCutoff(
-                drawCount, evalWindow, options.BacktestWarmup);
+                events, evalWindow, options.BacktestWarmup);
             IReadOnlyList<ScoringStrategy> seeds = ScoringStrategy.Candidates;
             ReportProgress(5, "Training strategies");
             // Multi-generation evolution strictly inside the training prefix (0..selectionCutoff).
@@ -253,11 +266,11 @@ public class AnalysisService : IAnalysisService
                 onProgress: (completed, total) =>
                     ReportProgress(30 + completed * 60 / total, "Validating strategies"),
                 ct: ct,
-                onStep: (_, stepFeatures, target) =>
+                onGroup: (stepFeatures, targets) =>
                 {
-                    if (target.Sequence <= onlineThrough) return;
-                    onlineModel.Update(stepFeatures, target.Numbers);
-                    onlineThrough = target.Sequence;
+                    if (targets[^1].Sequence <= onlineThrough) return;
+                    onlineModel.UpdateGroup(stepFeatures, targets.Select(t => t.Numbers).ToList());
+                    onlineThrough = targets[^1].Sequence;
                 },
                 ruleEras: lottery.MainPoolRules,
                 includeOnlineInHedge: true);
@@ -291,6 +304,15 @@ public class AnalysisService : IAnalysisService
             var members = await ledger.LoadMembersAsync(ct);
             await ledger.InitialiseHedgeAsync(backtest.HedgeWeights, members, latestSequence, ct);
             await db.SaveChangesAsync(ct);
+            if (lottery == LotteryProfile.UkLotto)
+            {
+                var challenger = backtest.SelectionStrategies
+                    .Where(s => s.Strategy.Name != Backtester.EnsembleName)
+                    .OrderByDescending(s => s.ThreePlusRate).ThenByDescending(s => s.AvgMatches)
+                    .ThenByDescending(s => s.RecencyWeightedAvg).ThenBy(s => s.Strategy.Name)
+                    .First().Strategy;
+                await new ConfirmationLedger(db, ledger).DeclareAsync(challenger, latestSequence, options, ct);
+            }
             await ledger.FreezeAsync(latestSequence, features, ct);
             await db.SaveChangesAsync(ct);
             var hedgeWeights = await ledger.LoadHedgeWeightsAsync(members, ct);
@@ -303,6 +325,9 @@ public class AnalysisService : IAnalysisService
                     ? new ScoringStrategy(Backtester.EnsembleName, 0, 0, 0, 0, 0, 0)
                     : memberStrategies.Concat(allStrategies)
                         .FirstOrDefault(s => s.Name == decision.ActiveName) ?? backtest.Best.Strategy;
+            if (decision.Source == ProspectiveConfirmation.Source)
+                activeStrategy = (await new ConfirmationLedger(db, ledger).LoadAsync(ct))!.Challenger
+                    with { Name = ProspectiveConfirmation.StrategyName };
 
             var snapshot = new AnalysisSnapshot
             {
@@ -324,6 +349,12 @@ public class AnalysisService : IAnalysisService
                 HedgeWeights = hedgeWeights,
                 Selection = decision,
             };
+            if (staleFrom is not null)
+                db.LearningStateEntries.Remove(await db.LearningStateEntries.SingleAsync(
+                    e => e.Key == ShadowLedger.StateStale, ct));
+            await ledger.SetStateAsync(ShadowLedger.StateLastError, "", ct);
+            await db.SaveChangesAsync(ct);
+            await transaction.CommitAsync(ct);
             lock (state.Sync)
             {
                 state.Snapshot = snapshot;
@@ -332,6 +363,15 @@ public class AnalysisService : IAnalysisService
                 state.ProgressStage = "Complete";
             }
             return snapshot;
+        }
+        catch (Exception ex)
+        {
+            await using var errorDb = await contextFactory.CreateDbContextAsync(CancellationToken.None);
+            var ledger = new ShadowLedger(errorDb, lottery, options);
+            await ledger.SetStateAsync(ShadowLedger.StateLastError,
+                $"Recalculation failed: {ex.GetType().Name}: {ex.Message}", CancellationToken.None);
+            await errorDb.SaveChangesAsync(CancellationToken.None);
+            throw;
         }
         finally
         {
@@ -405,7 +445,7 @@ public class AnalysisService : IAnalysisService
         IReadOnlyList<ScoringStrategy> freshCandidates, int generation, int latestSequence,
         CancellationToken ct)
     {
-        var learned = await db.LearnedStrategies.ToListAsync(ct);
+        var learned = await db.LearnedStrategies.Where(s => !s.Invalid).ToListAsync(ct);
         var live = learned.Where(s => s.Status != LearnedStatus.Retired).ToList();
         int lastAdmission = int.TryParse(
             await ledger.GetStateAsync(ShadowLedger.StateAdmissionSequence, ct), out int seq)
@@ -493,6 +533,16 @@ public class AnalysisService : IAnalysisService
         var decision = ProspectiveEvaluator.Choose(
             backtest.Best.Strategy.Name, records, currentName, currentSource, promotedAt, latestSequence,
             new SelectionSettings(options.MinProspectiveDraws, options.PromotionConfidence, options.MinHoldDraws));
+        if (lotterySelection.Current == LotteryProfile.UkLotto)
+        {
+            var evidence = await new ConfirmationLedger(db, ledger).ReviewAsync(ct)
+                ?? throw new InvalidOperationException("UK Lotto confirmation rules have not been declared.");
+            decision = new SelectionDecision(
+                evidence.Passed ? ProspectiveConfirmation.StrategyName : backtest.Best.Strategy.Name,
+                evidence.Passed ? ProspectiveConfirmation.Source : ProspectiveEvaluator.SourceBacktest,
+                evidence.Verdict, evidence.PValue is { } pValue ? 1 - pValue : null,
+                evidence.SampleSize, evidence.Passed ? latestSequence : 0);
+        }
 
         var inv = CultureInfo.InvariantCulture;
         await ledger.SetStateAsync(ShadowLedger.StateActiveName, decision.ActiveName, ct);
@@ -502,7 +552,7 @@ public class AnalysisService : IAnalysisService
         await ledger.SetStateAsync(ShadowLedger.StateActiveConfidence,
             decision.Confidence?.ToString("R", inv) ?? "", ct);
 
-        foreach (var s in await db.LearnedStrategies.Where(s => s.Status != LearnedStatus.Retired).ToListAsync(ct))
+        foreach (var s in await db.LearnedStrategies.Where(s => !s.Invalid && s.Status != LearnedStatus.Retired).ToListAsync(ct))
             s.Status = s.Name == decision.ActiveName && decision.Source == ProspectiveEvaluator.SourceProspective
                 ? LearnedStatus.Champion
                 : LearnedStatus.Challenger;

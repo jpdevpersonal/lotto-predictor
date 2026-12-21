@@ -48,13 +48,18 @@ public sealed class OnlineBallModel
 
     /// <summary>One gradient step using a precomputed feature matrix from strictly earlier draws.</summary>
     public void Update((int[] Numbers, double[][] X) matrix, IReadOnlyCollection<int> drawn)
+        => UpdateGroup(matrix, [drawn.ToArray()]);
+
+    public void UpdateGroup(FeatureSet features, IReadOnlyList<int[]> rounds) =>
+        UpdateGroup(PredictionEngine.FeatureMatrix(features), rounds);
+
+    public void UpdateGroup((int[] Numbers, double[][] X) matrix, IReadOnlyList<int[]> rounds)
     {
         var (numbers, x) = matrix;
         if (numbers.Length == 0) return;
-        var drawnSet = new HashSet<int>(drawn);
-        int k = 0;
-        for (int i = 0; i < numbers.Length; i++)
-            if (drawnSet.Contains(numbers[i])) k++;
+        var observedCounts = rounds.SelectMany(r => r).GroupBy(n => n)
+            .ToDictionary(g => g.Key, g => (double)g.Count() / rounds.Count);
+        double k = numbers.Sum(n => observedCounts.GetValueOrDefault(n));
         if (k == 0) return;
 
         // Softmax over eligible balls. For k balls drawn without replacement, the k-draw softmax
@@ -78,7 +83,7 @@ public sealed class OnlineBallModel
         var gradient = new double[PredictionEngine.FeatureCount];
         for (int i = 0; i < numbers.Length; i++)
         {
-            double observed = drawnSet.Contains(numbers[i]) ? 1 : 0;
+            double observed = observedCounts.GetValueOrDefault(numbers[i]);
             double diff = observed - k * p[i];
             var xi = x[i];
             for (int j = 0; j < PredictionEngine.FeatureCount; j++)
